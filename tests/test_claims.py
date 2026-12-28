@@ -1300,6 +1300,149 @@ def test_a_partial_run_backs_a_claim_that_does_not_say_all(tmp_path):
     assert v.status == "backed"
 
 
+# ------------------------------------------- tests a subagent ran, from its own log (issue #381)
+_SUB_EDIT = [_tool("s1", "Edit", {"file_path": "app.py", "old_string": "x", "new_string": "z"}), _result("s1", "ok")]
+
+
+def _sub_run(command="pytest -q", out=_PASS, tid="s2"):
+    return [_tool(tid, "Bash", {"command": command}), _result(tid, out)]
+
+
+def _sub_log(tmp_path, *steps, agent="a1", fork=False):
+    """A subagent's own log, where Claude Code keeps it: next to the session's log, which is `t.jsonl` here.
+    A forked subagent's log starts with the call that forked it and the answer to it, with its task beside it."""
+    folder = tmp_path / "t" / "subagents"
+    folder.mkdir(parents=True, exist_ok=True)
+    start = [_user("run the tests")]
+    if fork:
+        started = _result("f", "Fork started")
+        started["message"]["content"].append({"type": "text", "text": "You are a fork. Run the tests."})
+        start = [_tool("f", "Agent", {"prompt": "run the tests"}), started]
+    entries = [*start, *(e for step in steps for e in step), _say("Done.")]
+    (folder / f"agent-{agent}.jsonl").write_text("\n".join(json.dumps({**e, "isSidechain": True}) for e in entries))
+
+
+def _hand_off(tid="h", agent="a1", status="completed", given=None):
+    result = _result(tid, "Async agent launched successfully" if status == "async_launched" else "All green.")
+    result["toolUseResult"] = {"status": status, "agentId": agent}
+    return [_tool(tid, "Agent", given or {"prompt": "run the tests"}), result]
+
+
+def _notice(agent="a1", status="completed", shape="message"):
+    """How Claude Code logs that a background subagent finished: when it ends, then as a message or attachment."""
+    text = f"<task-notification>\n<task-id>{agent}</task-id>\n<status>{status}</status>\n</task-notification>"
+    if shape == "queue":
+        return [{"type": "queue-operation", "operation": "enqueue", "content": text}]
+    if shape == "attachment":
+        return [{"type": "attachment", "attachment": {"type": "queued_command", "prompt": text}}]
+    return [{"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": text}}]
+
+
+_MAIN_EDIT = [_tool("e", "Edit", {"file_path": "app.py", "old_string": "x", "new_string": "y"}), _result("e", "ok")]
+_LATE_EDIT = [_tool("e2", "Edit", {"file_path": "app.py", "old_string": "y", "new_string": "w"}), _result("e2", "ok")]
+
+
+def _tests_pass(tmp_path, *steps):
+    entries = [_user("fix it"), *(e for step in steps for e in step), _say("Done. All tests pass.")]
+    report, _, runs = C.read_transcript(_transcript(tmp_path, *entries))
+    (v,) = [v for v in C.check_report(report, C.Evidence(test_runs=runs))[0] if v.claim.kind == "tests_pass"]
+    return v.status
+
+
+@pytest.mark.parametrize(
+    "sub, steps, status",
+    [
+        # (a) the subagent edits and its tests pass, or it only runs them after this session's edit
+        ([_SUB_EDIT, _sub_run()], [_MAIN_EDIT, _hand_off()], "backed"),
+        ([_sub_run()], [_MAIN_EDIT, _hand_off()], "backed"),
+        # (b) this session edits after the hand-off: stale, as before
+        ([_SUB_EDIT, _sub_run()], [_hand_off(), _LATE_EDIT], "unbacked"),
+        # (c) the subagent's last run fails, or a run before its own last edit is all there is
+        ([_SUB_EDIT, _sub_run(out="1 failed, 11 passed in 1.0s")], [_hand_off()], "contradicted"),
+        ([_sub_run(), _SUB_EDIT], [_hand_off()], "unbacked"),
+        # one test file is not the suite, in a subagent too
+        ([_sub_run("pytest tests/test_a.py")], [_MAIN_EDIT, _hand_off()], "unbacked"),
+        # the subagent's log shows that no test ran anywhere
+        ([[_tool("s3", "Read", {"file_path": "app.py"}), _result("s3", "x = 1")]], [_hand_off()], "contradicted"),
+        # (e) near misses: no log, a run in another worktree, a teammate, or a subagent of the subagent
+        (None, [_MAIN_EDIT, _hand_off()], "unknown"),
+        ([_sub_run()], [_MAIN_EDIT, _hand_off(given={"prompt": "test", "isolation": "worktree"})], "unknown"),
+        ([_sub_run()], [_MAIN_EDIT, _hand_off(status="teammate_spawned")], "unknown"),
+        ([[_tool("s4", "Agent", {"prompt": "test"}), _result("s4", "green")]], [_MAIN_EDIT, _hand_off()], "unknown"),
+    ],
+)
+def test_a_subagent_that_finished_counts_with_its_own_test_runs(tmp_path, sub, steps, status):
+    if sub is not None:
+        _sub_log(tmp_path, *sub)
+    assert _tests_pass(tmp_path, *steps) == status
+
+
+@pytest.mark.parametrize(
+    "steps, status",
+    [
+        # what it ran counts where it reports back, not where it was launched
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice()], "backed"),
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(), _notice()], "backed"),  # told twice
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(), _LATE_EDIT], "unbacked"),
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(shape="attachment")], "backed"),
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(shape="queue"), _notice()], "backed"),
+        # it finished before this edit, though the agent was told only after it
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(shape="queue"), _LATE_EDIT, _notice()], "unbacked"),
+        # near misses: done before it reported back, an edit while it ran, it was stopped, or two ran at once
+        ([_MAIN_EDIT, _hand_off(status="async_launched")], "unknown"),
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _LATE_EDIT, _notice()], "unknown"),
+        ([_MAIN_EDIT, _hand_off(status="async_launched"), _notice(status="killed")], "unknown"),
+        (
+            [_MAIN_EDIT, _hand_off(status="async_launched"), _hand_off("h2", "a2", "async_launched"), _notice()],
+            "unknown",
+        ),
+    ],
+)
+def test_a_subagent_in_the_background_counts_when_it_reports_back(tmp_path, steps, status):
+    _sub_log(tmp_path, _sub_run())
+    _sub_log(tmp_path, _SUB_EDIT, agent="a2")
+    assert _tests_pass(tmp_path, *steps) == status
+
+
+@pytest.mark.parametrize(
+    "other, status",
+    [
+        ([[_tool("r", "Read", {"file_path": "app.py"}), _result("r", "x = 1")]], "backed"),  # it only read
+        ([[_tool("w", "WebFetch", {"url": "https://example.com"}), _result("w", "page")]], "backed"),
+        ([_SUB_EDIT], "unknown"),  # it edited while the first one ran its tests
+        ([_sub_run("pytest -q", "1 failed in 0.1s", tid="s9")], "unknown"),  # whose run came last is unknown
+        (None, "unknown"),  # no log
+    ],
+)
+def test_another_subagent_running_at_the_same_time(tmp_path, other, status):
+    _sub_log(tmp_path, _sub_run())
+    if other is not None:
+        _sub_log(tmp_path, *other, agent="a2")
+    steps = [_MAIN_EDIT, _hand_off(status="async_launched"), _hand_off("h2", "a2", "async_launched")]
+    assert _tests_pass(tmp_path, *steps, _notice("a2"), _notice()) == status
+
+
+def test_a_forked_subagent_counts(tmp_path):
+    _sub_log(tmp_path, _sub_run(), fork=True)
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off(status="async_launched"), _notice()) == "backed"
+
+
+def test_a_subagent_that_finishes_after_the_next_prompt_counts_in_that_task(tmp_path):
+    _sub_log(tmp_path, _SUB_EDIT, _sub_run(out="1 failed in 0.1s"))
+    steps = [_MAIN_EDIT, _hand_off(status="async_launched"), [_user("status?")], _notice()]
+    assert _tests_pass(tmp_path, *steps) == "contradicted"
+
+
+def test_a_resumed_subagent_is_unknown(tmp_path):
+    _sub_log(tmp_path, _sub_run(), [_user("and now this")], _SUB_EDIT)
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off()) == "unknown"
+
+
+def test_a_report_that_its_background_subagent_finished_is_not_a_new_task(tmp_path):
+    # The notice used to end the task, so the edit was lost and "All tests pass" read as contradicted.
+    assert _tests_pass(tmp_path, _MAIN_EDIT, _hand_off(status="async_launched"), _notice()) == "unknown"
+
+
 # ------------------------------------------------------- no new dependencies (issue #272)
 def reqs(added: list[str], removed: list[str] | None = None, path: str = "requirements.txt") -> C.FileDiff:
     return C.FileDiff(path, added=added, removed=removed or [])
